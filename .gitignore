@@ -1,0 +1,30 @@
+# Local secrets and credentials
+.env
+.env.*
+*.env
+*.env.*
+*.key
+*.pem
+*.p12
+*.pfx
+secrets.*
+credentials.*
+/private/
+/work/
+
+# Local databases and logs
+*.sqlite*
+*.db
+*.db-*
+*.log
+
+# Python and macOS generated files
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.DS_Store
