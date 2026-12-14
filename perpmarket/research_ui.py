@@ -144,6 +144,43 @@ async def btc_weekly_bars(session):
     return weeks
 
 
+def fed_events(calendar):
+    lines = []
+    today = datetime.now(ZoneInfo("America/New_York")).date().isoformat()
+    events = []
+    if isinstance(calendar, dict):
+        for item in calendar.get("events", []):
+            if not isinstance(item,dict) or not item.get("month"):
+                continue
+            day = str(item.get("days", "")).split("-")[0].strip()
+            if not day.isdigit():
+                continue
+            date = f"{item['month']}-{int(day):02}"
+            if date >= today:
+                clock = str(item.get("time") or "").replace(".", "").upper()
+                try:
+                    scheduled = datetime.strptime(
+                        date + " " + clock, "%Y-%m-%d %I:%M %p"
+                    ).replace(tzinfo=ZoneInfo("America/New_York"))
+                    if scheduled.timestamp() < time.time():
+                        continue
+                except ValueError:
+                    pass
+                events.append(
+                    (date, str(item.get("time") or ""), unescape(item.get("title") or ""))
+                )
+    def event_order(event):
+        try:
+            hour = datetime.strptime(event[1].replace(".","").upper(), "%I:%M %p")
+            return event[0], hour.hour, hour.minute
+        except ValueError:
+            return event[0], 24, 0
+    lines.extend("　".join(e) for e in sorted(events, key=event_order)[:5])
+    if not events:
+        lines.append("近期日程未覆盖")
+    return lines
+
+
 async def btc_context():
     async with client() as s:
         quotes = "https://query1.finance.yahoo.com/v8/finance/chart/"
@@ -250,47 +287,8 @@ async def btc_context():
             except (TypeError, KeyError, IndexError):
                 lines.append(label + "　未覆盖")
         lines += ["", "美联储 · 近期日程（美国东部时间）"]
-        today = datetime.now(ZoneInfo("America/New_York")).date().isoformat()
-        events = []
-        if isinstance(macro[-1], dict):
-            for item in macro[-1].get("events", []):
-                day = str(item.get("days", "")).split("-")[0].strip()
-                if not day.isdigit():
-                    continue
-                date = f"{item['month']}-{int(day):02}"
-                if date >= today:
-                    clock = item.get("time", "").replace(".", "").upper()
-                    try:
-                        scheduled = datetime.strptime(
-                            date + " " + clock, "%Y-%m-%d %I:%M %p"
-                        ).replace(tzinfo=ZoneInfo("America/New_York"))
-                        if scheduled.timestamp() < time.time():
-                            continue
-                    except ValueError:
-                        pass
-                    events.append(
-                        (date, item.get("time", ""), unescape(item.get("title", "")))
-                    )
-        lines.extend("　".join(e) for e in sorted(events, key=lambda e: e[0])[:5])
-        if not events:
-            lines.append("近期日程未覆盖")
+        lines.extend(fed_events(macro[-1]))
         return "\n".join(lines)
-
-
-class Context(ModalScreen):
-    BINDINGS = [("escape", "dismiss", "返回")]
-
-    def compose(self):
-        with VerticalScroll():
-            yield Static("正在读取 BTC 背景…", id="context", markup=False)
-        yield Footer()
-
-    def on_mount(self):
-        self.refresh_context()
-
-    @work(exclusive=True)
-    async def refresh_context(self):
-        self.query_one("#context", Static).update(await btc_context())
 
 
 async def excursions(coin, direction, entry, start, end):

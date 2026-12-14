@@ -103,6 +103,10 @@ class History:
             basis=change(s.c, p.c) if p and s else None,
         )
 
+    def volume_qty(self, end, bins):
+        bars = [self.perp.get(t) for t in range(end - bins * STEP, end, STEP)]
+        return sum(bar.v for bar in bars) if all(bars) else None
+
     def range_24h(self):
         bars = [self.perp.get(t) for t in range(self.end - DAY, self.end, STEP)]
         if not all(bars):

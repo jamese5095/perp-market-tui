@@ -28,7 +28,7 @@ INSTRUCTIONS = """
 BTC 优先看现货和永续是否背离，HYPE、UNI 可结合协议新闻，NVDA、CRCL 关注公司消息和永续定价，
 XAU、CL 关注可见的宏观或供需消息。只有实际证据支持时才展开，不能用永续数据推断其他市场的持仓。
 
-只返回 JSON 对象，格式如下：
+只返回 JSON 对象，judgment 直接写可单独阅读的一句话摘要。格式如下：
 {"judgment":"一句盘面判断","paragraphs":["一到三个自然段"],
  "watch":["最多三个可检验的观察条件"],"limitations":"影响判断的数据缺口，无则空字符串",
  "comparison":"有上次快照且出现实质变化时，说明改变在哪里，否则空字符串",
@@ -42,11 +42,6 @@ def available_news(now, news):
         f"news_{i}": story for i, story in enumerate(news.items[:8], 1)
         if 0 <= now - story.headline.timestamp < 86400
     } if news else {}
-
-
-def window_qty(history, end, bins):
-    volumes = [history.perp.get(t) for t in range(end - bins * STEP, end, STEP)]
-    return sum(bar.v for bar in volumes) if all(volumes) else None
 
 
 def compact_number(value):
@@ -66,7 +61,7 @@ def series_snapshot(history, comparison, bins, periods):
         close = history.perp.get(end - STEP)
         row = (
             end // 1000, close.c if close else None, metrics["px"],
-            window_qty(history, end, bins), history.oi.get(end), metrics["oi"],
+            history.volume_qty(end, bins), history.oi.get(end), metrics["oi"],
             metrics["delta"], metrics["spotdelta"],
             comparison.net_volume(end, bins) if comparison else None,
         )
@@ -102,8 +97,8 @@ def make_evidence(snapshot, now, history, book, comparison, news):
                 ("BN_spot_net_taker_qty", "spotdelta"),
             ):
                 record(f"{name}_{window}", metrics[field], as_of)
-            volume = window_qty(history, history.end, count)
-            previous = window_qty(history, history.end - count * STEP, count)
+            volume = history.volume_qty(history.end, count)
+            previous = history.volume_qty(history.end - count * STEP, count)
             record(f"HL_trade_volume_qty_{window}", volume, as_of)
             if previous and volume is not None:
                 record(f"HL_volume_vs_previous_equal_window_x_{window}", volume / previous, as_of)
@@ -179,6 +174,62 @@ def make_evidence(snapshot, now, history, book, comparison, news):
     return evidence
 
 
+def make_binance_evidence(now, history, live, news, ranges, funding_hours, daily_volumes,
+                          *, liquidation_windows=None, depth_changes=None):
+    """Copy values into the analysis request at the moment G is pressed."""
+    from .market_view import matrix
+
+    evidence = {
+        "data_quality": {
+            "missing_value": "null 表示未覆盖或不可用",
+            "liquidations": "仅每合约每秒最大快照中的已完全成交订单，非总清算量；连接覆盖不等于事件全覆盖。未观测到不能推断为零。",
+            "relative_volume": "前 6–12 个等长不重叠窗口的中位数；24h 可使用此前 UTC 日量中位数",
+            "spot_delta": "仅 Binance 现货对照",
+        },
+    }
+    if history:
+        for period, values in matrix(history, daily_volumes).items():
+            evidence[f"BN_closed_{period}"] = {
+                **{key: compact_number(value) for key, value in values.items()},
+                "as_of_unix": history.end // 1000,
+            }
+        bounds = history.range_24h()
+        if bounds:
+            evidence["BN_range_24h"] = dict(zip(("low", "high", "close"), bounds))
+    for days, (bounds, _) in ranges.items():
+        if bounds:
+            evidence[f"BN_UTC_range_{days}d"] = dict(zip(("low", "high", "close"), bounds))
+    if live and live.quote and -5 <= now - live.quote[0] <= 20:
+        ts, mark, index, rate, next_funding = live.quote
+        evidence["BN_futures_quote"] = {
+            "as_of_unix": ts, "mark_USDT": mark, "index_USDT": index,
+            "last_funding_pct": rate, "last_observed_interval_hours": funding_hours,
+            "next_funding_unix": next_funding / 1000,
+        }
+    if live and live.book and -5 <= now - live.book[0] <= 20:
+        ts, spread, bid, ask, bid_limited, ask_limited = live.book
+        evidence["BN_book_0p5pct"] = {
+            "as_of_unix": ts, "spread_bp": spread,
+            "bid_USDT": bid, "ask_USDT": ask,
+            "bid_is_lower_bound": bid_limited, "ask_is_lower_bound": ask_limited,
+        }
+    for period, window in (liquidation_windows or {}).items():
+        if window and (window.covered or window.count):
+            evidence[f"BN_observed_liquidations_{period}"] = {
+                "long_USDT": window.long_usdt or None, "short_USDT": window.short_usdt or None,
+                "snapshot_count": window.count, "connected_seconds": window.covered,
+                "window_seconds": window.seconds,
+            }
+    if depth_changes:
+        evidence["BN_depth_changes"] = depth_changes
+    for key, story in available_news(now, news).items():
+        evidence[key] = {
+            "headline": story.headline.title[:320], "source": story.source,
+            "published_unix": story.headline.timestamp,
+        }
+    return evidence
+
+
 def parse_response(payload, evidence, *, has_previous=False):
     choice = payload["choices"][0]
     if choice.get("finish_reason") != "stop":
@@ -221,7 +272,12 @@ def parse_response(payload, evidence, *, has_previous=False):
     }
 
 
-async def analyze(session, key, coin, now, evidence, previous=None):
+async def analyze(session, key, coin, now, evidence, previous=None, *, instructions=INSTRUCTIONS):
+    if "BTC_volatility" in evidence:
+        instructions += ("\n如有相关信号，解释 Deribit DVOL 与价格、Binance 实现波动率的变化。"
+                         "IV 不代表方向或触及概率。期限结构为平值估算，25Δ 偏斜为看跌减看涨，"
+                         "正值表示下行保护较贵。区分偏斜水平和变化，只有实际变化可用时才讨论风险溢价扩大或收窄。"
+                         "本机历史缺失不推测分位，不能用偏斜推断交易者身份。区分分钟与整点口径，风险降温不能单独证明见底。")
     context = {
         "asset": coin, "as_of_unix": now,
         "evidence": evidence, "valid_reference_ids": list(evidence),
@@ -235,7 +291,7 @@ async def analyze(session, key, coin, now, evidence, previous=None):
         "max_tokens": 1800,
         "response_format": {"type": "json_object"},
         "messages": [
-            {"role": "system", "content": INSTRUCTIONS},
+            {"role": "system", "content": instructions},
             {"role": "user", "content": json.dumps(context, ensure_ascii=False, allow_nan=False)},
         ],
     }

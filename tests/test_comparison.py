@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 
-from perpmarket.comparison import load_comparison
+from perpmarket.comparison import FUTURES_SYMBOLS, futures_snapshot, load_comparison
 from perpmarket.hyperliquid import book_snapshot
 from perpmarket.structure import Bar, DAY, History, STEP
 
@@ -46,6 +46,20 @@ class MarketComparison(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(bid, 299.6)
         self.assertAlmostEqual(ask, 400.4)
         self.assertEqual((bid_limited, ask_limited), (True, False))
+
+    async def test_equity_futures_book_and_funding_use_usdt_contract(self):
+        depth = {"T": 100000, "bids": [["99.9", "2"], ["99.8", "1"]],
+                 "asks": [["100.1", "4"], ["101", "3"]]}
+        premium = {"time": 100000, "markPrice": "100", "indexPrice": "99.9",
+                   "lastFundingRate": "0.0001", "nextFundingTime": 400000}
+        with patch("perpmarket.comparison.get", side_effect=[depth, premium]) as get:
+            result = await futures_snapshot(None, "NVDA")
+        self.assertEqual([call.kwargs["symbol"] for call in get.call_args_list], ["NVDAUSDT"] * 2)
+        self.assertEqual(FUTURES_SYMBOLS["CL"], "CLUSDT")
+        self.assertEqual(result.quote, (100, 100, 99.9, .01, 400000))
+        self.assertAlmostEqual(result.book[1], 20)
+        self.assertAlmostEqual(result.book[2], 299.6)
+        self.assertEqual(result.book[-2:], (True, False))
 
     def test_range_requires_all_intervals(self):
         history = History("BTC", DAY)

@@ -61,6 +61,11 @@ class DeepSeekAnalysis(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(payload["stream"])
         self.assertFalse(session.kwargs["allow_redirects"])
         self.assertNotIn("tools", payload)
+        evidence["BTC_volatility"] = {"dvol_pct":65.2}
+        await analyze(session, "test", "BTC", 1000, evidence)
+        messages = session.kwargs["json"]["messages"]
+        self.assertIn("25Δ", messages[0]["content"])
+        self.assertEqual(json.loads(messages[1]["content"])["evidence"]["BTC_volatility"]["dvol_pct"], 65.2)
         self.assertEqual(json.loads(payload["messages"][1]["content"])["previous_analysis"], {"as_of_unix": 900})
 
     def test_rejects_blank_or_truncated_reply(self):

@@ -8,9 +8,8 @@ import stat
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import Awaitable, Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
-from difflib import SequenceMatcher
 from email.utils import parsedate_to_datetime
 from html import unescape
 from pathlib import Path
@@ -19,16 +18,19 @@ from zoneinfo import ZoneInfo
 
 import aiohttp
 
+from .event_matching import headline_signature, is_progress, same_event
+
 EQN = "https://api.eqn.news/public/v1/news"
 PAN = "https://www.panewslab.com/rss.xml?lang=zh&type=NEWS"
 BLOCK = "https://api-pro.theblockbeats.info/v1/newsflash"
+TECHFLOW = "https://www.techflowpost.com/rss/v2/feed.xml?lang=zh-CN&type=all&topic=ai-stock&tag=all"
 DAY = 86400
 
 TOPICS = {
     "BTC": r"\b(?:BTC|bitcoin)\b|比特币",
     "HYPE": r"hyperliquid|(?-i:\bHYPE\b)|超液",
     "UNI": r"uniswap|(?-i:(?<![A-Za-z0-9_])UNI(?![A-Za-z0-9_]))",
-    "NVDA": r"\b(?:NVDA|NVIDIA)\b|英伟达",
+    "NVDA": r"(?<![A-Za-z0-9_])(?:NVDA|NVIDIA)(?![A-Za-z0-9_])|英[伟偉][达達]",
     "CRCL": r"\b(?:CRCL|USDC)\b|circle internet|circle.{0,25}稳定币",
     "XAU": r"\bXAU(?:USD)?\b|\bgold (?:price|prices|ETF|futures)\b|黄金|金价",
     "CL": r"\bWTI\b|\bcrude(?: oil)?\b|\boil (?:price|prices|inventory|stocks)\b|\bOPEC\b|原油|油价",
@@ -55,6 +57,7 @@ class Article:
 class Story:
     reports: tuple[Article, ...]
     assets: tuple[str, ...]
+    is_update: bool = False
 
     @property
     def headline(self):
@@ -65,6 +68,10 @@ class Story:
         return " · ".join(dict.fromkeys(report.source for report in self.reports))
 
     @property
+    def source_count(self):
+        return len({report.source for report in self.reports})
+
+    @property
     def url(self):
         return self.headline.url
 
@@ -73,6 +80,7 @@ class Story:
 class NewsResult:
     items: list[Story]
     unavailable: list[str]
+    errors: list[str] = field(default_factory=list)
 
 
 def report_link(article):
@@ -84,57 +92,62 @@ def report_link(article):
     return url.netloc.lower(), url.path.rstrip("/"), query
 
 
-def headline_key(title):
-    title = re.sub(r"^(?:数据|分析师|快讯|消息)\s*[:：]\s*", "", title.strip())
-    title = re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", title.casefold())
-    title = title.replace("交易平台", "交易所").replace("bitcoin", "比特币")
-    numbers = tuple(re.findall(r"[+−-]?\d+(?:\.\d+)?\s*(?:[%％万亿]|usd|btc|美元|桶)?", title))
-    qualifiers = tuple(sorted(set(re.findall(
-        r"净流入|净流出|上调|下调|增持|减持|买入|卖出|涨|跌|澄清|否认|修正|更正|确认|"
-        r"(?:denies|revises|confirms|inflows?|outflows?)", title
-    ))))
-    return re.sub(r"[^\w]+", "", title), tuple(n.replace(" ", "") for n in numbers), qualifiers
-
-
 def group_stories(tagged_reports):
-    ordered = sorted(
-        tagged_reports, key=lambda pair: (pair[1].pinned, pair[1].timestamp),
-        reverse=True,
-    )
+    ordered = sorted(tagged_reports, key=lambda pair: (pair[1].pinned, pair[1].timestamp), reverse=True)
     groups = []
     links = {}
     for asset, report in ordered:
         identity = report_link(report)
-        if identity in links:
-            links[identity][1].add(asset)
+        # A URL normally identifies a report. A materially rewritten headline
+        # at the same URL can describe a later version of the event.
+        normalized = headline_signature(report.title)
+        duplicates = links.setdefault(identity, {})
+        version = (normalized.text, tuple((q.value, q.unit) for q in normalized.quantities))
+        if version in duplicates:
+            duplicates[version][1].add(asset)
             continue
-        title, numbers, qualifiers = headline_key(report.title)
         match = None
-        if title and not (report.date_only or report.pinned):
+        if normalized.text and not (report.date_only or report.pinned):
             for group in groups:
                 first = group[0][0]
                 if first.pinned or first.date_only:
                     continue
                 elapsed = first.timestamp - report.timestamp
-                if elapsed > 3 * 3600:
+                if elapsed > 24 * 3600:
                     break
-                other_title, other_numbers, other_qualifiers = group[2]
-                if numbers != other_numbers or qualifiers != other_qualifiers:
+                # Keep market-specific reports separate unless the headline
+                # itself matches, e.g. when it names more than one watched asset.
+                if asset not in group[1] and normalized.text != group[2].text:
                     continue
-                if title == other_title or (
-                    first.source != report.source
-                    and min(len(title), len(other_title)) >= 16
-                    and SequenceMatcher(None, title, other_title, autojunk=False).ratio() >= 0.88
+                same_day = datetime.fromtimestamp(first.timestamp).date() == datetime.fromtimestamp(report.timestamp).date()
+                if same_event(
+                    normalized, group[2], different_source=first.source != report.source,
+                    elapsed=elapsed, same_day=same_day,
                 ):
                     match = group
                     break
         if match is None:
-            match = ([], set(), (title, numbers, qualifiers))
+            match = ([], set(), normalized)
             groups.append(match)
         match[0].append(report)
         match[1].add(asset)
-        links[identity] = match
-    return [Story(tuple(reports), tuple(sorted(assets))) for reports, assets, _ in groups]
+        duplicates[version] = match
+
+    stories = []
+    for i, (reports, assets, signature) in enumerate(groups):
+        lead = reports[0]
+        earliest = min(a.timestamp for a in reports)
+        update = False
+        if not lead.pinned and not lead.date_only:
+            for previous, previous_assets, previous_signature in groups[i + 1:]:
+                latest_previous = previous[0].timestamp
+                if earliest - latest_previous > 24 * 3600:
+                    break
+                if latest_previous <= earliest and assets & previous_assets and is_progress(signature, previous_signature):
+                    update = True
+                    break
+        stories.append(Story(tuple(reports), tuple(sorted(assets)), update))
+    return stories
 
 
 def combine_news(results):
@@ -146,6 +159,7 @@ def combine_news(results):
             for article in story.reports
         ),
         list(dict.fromkeys(source for result in results.values() for source in result.unavailable)),
+        list(dict.fromkeys(error for result in results.values() for error in result.errors)),
     )
 
 
@@ -155,6 +169,7 @@ class Source:
     ttl: int
     fetch: Callable[[], Awaitable[list[Article]]]
     cache_id: str = ""
+    coins: tuple[str, ...] | None = None
 
 
 def read_api_key(variable):
@@ -205,10 +220,26 @@ def clean(value):
     return " ".join(unescape(value or "").split())
 
 
+class NewsHTTPError(ValueError):
+    def __init__(self, status):
+        super().__init__(f"HTTP {status}")
+        self.status = status
+
+
+def issue_description(error):
+    if status := getattr(error, "status", None):
+        return f"HTTP {status}"
+    if isinstance(error, TimeoutError):
+        return "请求超时"
+    if isinstance(error, (aiohttp.ClientConnectionError, OSError)):
+        return "连接失败"
+    return "响应异常"
+
+
 async def request(s, url, *, secret=False, **kwargs):
     async with s.get(url, allow_redirects=not secret, **kwargs) as response:
         if response.status != 200:
-            raise ValueError("资讯端点暂不可用")
+            raise NewsHTTPError(response.status)
         chunks = bytearray()
         async for chunk in response.content.iter_chunked(64 * 1024):
             chunks.extend(chunk)
@@ -278,12 +309,16 @@ class NewsService:
         self.db = db
         self.inflight = {}
         self.retry_after = {}
+        self.last_error = {}
         db.execute("""create table if not exists news_cache (
             source text primary key, fetched real, items text
         )""")
 
     def sources(self, session):
-        sources = [Source("PANews", 300, lambda: rss(session, "PANews", PAN))]
+        sources = [
+            Source("PANews", 300, lambda: rss(session, "PANews", PAN)),
+            Source("深潮", 300, lambda: rss(session, "深潮", TECHFLOW), coins=("NVDA",)),
+        ]
         sources.extend(
             Source(
                 "方程式", 300, lambda ch=channel: equation_news(session, ch),
@@ -295,17 +330,19 @@ class NewsService:
             sources.append(Source("律动", 900, lambda: blockbeats(session, key)))
         return sources
 
-    async def read(self, source, cache_id):
+    async def read(self, source, cache_id, *, force=False):
         now = time.time()
         row = self.db.execute(
             "select fetched,items from news_cache where source=?", (cache_id,)
         ).fetchone()
         previous = [Article(**item) for item in json.loads(row["items"])] if row else []
-        if row and now - row["fetched"] < source.ttl:
-            return previous, False
-        if now < self.retry_after.get(cache_id, 0):
-            return previous, True
         task = self.inflight.get(cache_id)
+        if task is None:
+            last_error = self.last_error.get(cache_id)
+            if now < self.retry_after.get(cache_id, 0) and (not force or last_error == "HTTP 429"):
+                return previous, last_error or "等待重试"
+            if not force and row and now - row["fetched"] < source.ttl:
+                return previous, None
         if task is None:
             task = self.inflight[cache_id] = asyncio.create_task(source.fetch())
         try:
@@ -319,9 +356,10 @@ class NewsService:
             TypeError,
             ET.ParseError,
             OSError,
-        ):
+        ) as error:
             self.retry_after[cache_id] = now + min(source.ttl, 300)
-            return previous, True
+            reason = self.last_error[cache_id] = issue_description(error)
+            return previous, reason
         finally:
             if self.inflight.get(cache_id) is task:
                 self.inflight.pop(cache_id)
@@ -334,19 +372,23 @@ class NewsService:
                     json.dumps([asdict(item) for item in items], ensure_ascii=False),
                 ),
             )
-        return items, False
+        self.retry_after.pop(cache_id, None)
+        self.last_error.pop(cache_id, None)
+        return items, None
 
-    async def load(self, s, coin):
-        sources = self.sources(s)
+    async def load(self, s, coin, *, force=False):
+        sources = [source for source in self.sources(s) if source.coins is None or coin in source.coins]
         result = await asyncio.gather(
-            *(self.read(source, source.cache_id or source.name) for source in sources)
+            *(self.read(source, source.cache_id or source.name, force=force) for source in sources)
         )
         pattern = re.compile(TOPICS[coin], re.I)
         now = time.time()
-        items, missing = [], []
-        for source, (entries, stale) in zip(sources, result):
-            if stale and source.name not in missing:
-                missing.append(source.name)
+        items, missing, errors = [], [], []
+        for source, (entries, issue) in zip(sources, result):
+            if issue:
+                if source.name not in missing:
+                    missing.append(source.name)
+                errors.append(f"{source.cache_id or source.name} {issue}")
             items.extend(
                 a
                 for a in entries
@@ -354,4 +396,4 @@ class NewsService:
                 and a.timestamp <= now + 300
                 and pattern.search(a.title)
             )
-        return NewsResult(group_stories((coin, item) for item in items), missing)
+        return NewsResult(group_stories((coin, item) for item in items), missing, errors)

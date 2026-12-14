@@ -8,6 +8,9 @@ version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = ["aiohttp>=3.12,<4", "textual>=8,<9", "certifi"]
 
+[project.optional-dependencies]
+mcp = ["mcp>=1.12,<2"]
+
 [project.scripts]
 market = "perpmarket.cli:main"
 

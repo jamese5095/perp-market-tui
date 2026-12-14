@@ -13,13 +13,17 @@ WATCHLIST = ("BTC", "HYPE", "UNI", "NVDA", "CRCL", "XAU", "CL")
 COINS = WATCHLIST + ("ETH", "SOL")
 
 
-def database():
-    path = Path(
+def database_path():
+    return Path(
         os.environ.get(
             "MARKET_DB",
             Path.home() / "Library/Application Support/perp-market/history.sqlite3",
         )
     )
+
+
+def database():
+    path = database_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(path)
     db.row_factory = sqlite3.Row
